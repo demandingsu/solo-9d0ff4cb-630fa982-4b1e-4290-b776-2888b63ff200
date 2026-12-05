@@ -36,6 +36,16 @@ PUBLISHING ──读回展品号与登记号一致──▶ OPEN（终态：展�
 - 回报代号小于期望代号 → 记 `STALE_REPORT` 流水，**绝不推进状态**；
 - 回报代号一致但显示内容不符（该空白时非空白 / 该显示新号时不对）→ 记 `CONFLICT`，停在原步骤。
 
+### 撤单（abort）防护
+
+- 撤单成功立即把该工单**尚未写屏的排队指令标记为 `canceled`**，待执行数当场扣除；
+- 设备即使已取到该批指令，同步时逐条重验：指令已作废或工单已终态则跳过，**不写屏、不回报推进**（流水 `COMMAND_SKIPPED_TERMINAL`）；
+- 撤单后该工单任何迟到/补发的回执（即使内容正确）一律记 `TERMINAL_REPORT_IGNORED`，
+  **不改变 ABORTED 状态、不开放展柜**；
+- 新签读回确认先完成（OPEN 终态）后，撤单请求返回 409「按已开放退回」；
+- 服务启动时自动迁移旧 SQLite 卷：旧版本撤单遗留在队列里的 pending 指令统一作废
+  （流水 `LEGACY_COMMAND_CANCELED`，幂等）。
+
 ## API
 
 ### 馆员流程 `/api`
@@ -45,7 +55,7 @@ PUBLISHING ──读回展品号与登记号一致──▶ OPEN（终态：展�
 | GET | `/api/jobs/{id}` | 查当前状态、卡点原因（离线/等回报/内容冲突）、完整事件流水 |
 | GET | `/api/jobs` | 全部工单，可 `?cabinet_no=` 过滤 |
 | POST | `/api/jobs/{id}/register` | 登记上柜实物号；错号退回（REJECTED，展签留空），对号发新签 |
-| POST | `/api/jobs/{id}/abort` | 放弃工单 |
+| POST | `/api/jobs/{id}/abort` | 放弃工单：作废未写屏指令；已 OPEN 则 409 退回，迟到回执不再生效 |
 | GET | `/api/cabinets` | 展柜开放状态与当前实物号 |
 
 ### 电子纸模拟器 `/sim`
@@ -69,6 +79,12 @@ PUBLISHING ──读回展品号与登记号一致──▶ OPEN（终态：展�
 7. 迟到回报演示：先 `drop-receipts:true` 再对 CAB-003 发起换展并 sync（回报截留），
    `deliver-receipts` 补发推进到 CLEARED；register 后调 `report-current`
    （旧代号重发）→ 返回 `stale:true`、状态不变、流水出现 STALE_REPORT；最后 sync 才 OPEN
+8. 离线撤单演示：对 CAB-001 发起换展后 `online:false` 断线，直接 `POST /api/jobs/{id}/abort`
+   → ABORTED 且设备视图 `pending_commands` 立即变 0；恢复 `online:true` 后 sync，
+   `applied: []`、电子纸仍显示旧签、展柜不开放
+9. 撤单与补发交错：`drop-receipts:true` 走完到 PUBLISHING（新签已上屏、正确回执截留），
+   先 abort 再 `deliver-receipts` → 回执返回 `ignored:true`，工单保持 ABORTED、展柜不开放，
+   流水出现 TERMINAL_REPORT_IGNORED；若先补发读回确认成 OPEN，再 abort 会得到 409 已开放退回
 
 ## 测试
 

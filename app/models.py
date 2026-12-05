@@ -83,7 +83,7 @@ class DeviceCommand(Base):
     # clear / publish
     command: Mapped[str] = mapped_column(String(16), nullable=False)
     payload: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    # pending / delivered
+    # pending（排队待执行）/ delivered（已写屏回报）/ canceled（工单终态作废，禁止执行）
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     job_id: Mapped[str | None] = mapped_column(ForeignKey("jobs.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

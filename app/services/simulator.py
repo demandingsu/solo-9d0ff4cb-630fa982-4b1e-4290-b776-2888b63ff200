@@ -9,7 +9,7 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import Device, DeviceCommand, SimDevice, SimHeldReceipt
+from ..models import Device, DeviceCommand, Job, SimDevice, SimHeldReceipt
 from . import jobs
 
 
@@ -32,10 +32,15 @@ def _hold_or_report(db: Session, sim: SimDevice, generation: int, display: str |
 
 
 def sync(db: Session, cabinet_no: str) -> dict:
-    """设备一次“联网同步”：拉取排队指令、执行、回报。"""
+    """设备一次“联网同步”：拉取排队指令、执行、回报。
+
+    撤单可能与同步/批量补发交错发生，因此每条指令执行前都以当前事务中的
+    最新状态重新核验：指令已作废或其归属工单已终态，则跳过且不写屏、不回报。
+    """
     sim = ensure_sim_device(db, cabinet_no)
     if not sim.online:
-        return {"cabinet_no": cabinet_no, "online": False, "applied": [], "note": "设备离线，未拉取指令"}
+        return {"cabinet_no": cabinet_no, "online": False, "applied": [],
+                "skipped": [], "note": "设备离线，未拉取指令"}
 
     stmt = (
         select(DeviceCommand)
@@ -44,7 +49,33 @@ def sync(db: Session, cabinet_no: str) -> dict:
     )
     commands = list(db.execute(stmt).scalars())
     applied = []
+    skipped = []
     for cmd in commands:
+        # 同步期间撤单可能已把指令标记为 canceled / 工单置为终态，逐条重验
+        owner = db.get(Job, cmd.job_id) if cmd.job_id else None
+        if cmd.status != "pending" or owner is None or owner.is_terminal:
+            if cmd.status == "pending":
+                # 工单已终态/无归属而指令还挂在队列里（兼容旧数据/并发窗口），现场作废
+                cmd.status = "canceled"
+            if owner is None:
+                skipped.append({
+                    "generation": cmd.generation,
+                    "command": cmd.command,
+                    "reason": "指令无归属工单，作废，不写屏",
+                })
+                continue
+            skipped.append({
+                "generation": cmd.generation,
+                "command": cmd.command,
+                "reason": f"归属工单已终态（{owner.status}），指令作废，不写屏",
+            })
+            jobs._log(
+                db,
+                owner,
+                "COMMAND_SKIPPED_TERMINAL",
+                f"同步时跳过 gen={cmd.generation} 的 {cmd.command} 指令：工单已 {owner.status}，屏幕不更新",
+            )
+            continue
         display = "" if cmd.command == "clear" else cmd.payload
         sim.sim_generation = cmd.generation
         sim.sim_display = display
@@ -56,7 +87,8 @@ def sync(db: Session, cabinet_no: str) -> dict:
         receipt = _hold_or_report(db, sim, cmd.generation, display)
         applied[-1]["receipt"] = receipt
     db.commit()
-    return {"cabinet_no": cabinet_no, "online": True, "applied": applied}
+    return {"cabinet_no": cabinet_no, "online": True,
+            "applied": applied, "skipped": skipped}
 
 
 def report_current(db: Session, cabinet_no: str) -> dict:

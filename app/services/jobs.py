@@ -136,33 +136,86 @@ def abort_job(db: Session, job_id: str) -> Job:
     if job is None:
         raise LookupError("工单不存在")
     if job.is_terminal:
-        raise RuntimeError(f"工单已结束（{job.status}）")
+        if job.status == "OPEN":
+            raise RuntimeError("新签读回已确认、展柜已开放，撤单请求按已开放退回")
+        raise RuntimeError(f"工单已结束（{job.status}），不能撤单")
     job.status = "ABORTED"
     job.is_terminal = True
-    _log(db, job, "JOB_ABORTED", "馆员放弃本工单，展柜保持停用")
+    canceled = (
+        db.execute(
+            select(DeviceCommand).where(
+                DeviceCommand.job_id == job.id,
+                DeviceCommand.status == "pending",
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for cmd in canceled:
+        # 撤单立即生效：尚未写屏的指令当场作废，从待执行队列扣除，
+        # 即使设备此前已取到该批指令，同步时也会按终态跳过（见 simulator.sync）
+        cmd.status = "canceled"
+    _log(
+        db,
+        job,
+        "JOB_ABORTED",
+        f"馆员撤单，展柜保持停用；作废 {len(canceled)} 条尚未写屏的排队指令"
+        f"（代号 {sorted(c.generation for c in canceled)}）",
+    )
     db.commit()
     db.refresh(job)
     return job
 
 
 def ingest_report(db: Session, cabinet_no: str, generation: int, displayed_item: str | None) -> dict:
-    """接收电子纸回报（设备主动上报或模拟器补送），按代号对账。"""
+    """接收电子纸回报（设备主动上报或模拟器补送），按代号与指令归属对账。
+
+    对账以“该代号指令归属的工单”为准，而不是当前进行中的工单：
+    工单一旦进入终态（撤单/退回/开放），其指令的任何迟到、补发回报都只能记
+    流水，绝不改变终态、绝不开放展柜。
+    """
     device = db.get(Device, cabinet_no)
     if device is None:
         device = Device(cabinet_no=cabinet_no, generation=0)
         db.add(device)
         db.flush()
+    # 设备事实回报照常留痕，便于追溯设备最后一次上报的屏幕内容
     device.last_report_generation = generation
     device.displayed_item = displayed_item
     device.updated_at = utcnow()
 
-    job = _active_job(db, cabinet_no)
-    result = {"advanced": False, "stale": False, "status": job.status if job else None}
+    result = {"advanced": False, "stale": False, "ignored": False, "status": None}
 
+    # 先按代号定位指令及其归属工单（撤单后工单已非“进行中”，不能只查活跃工单）
+    cmd = db.execute(
+        select(DeviceCommand).where(
+            DeviceCommand.cabinet_no == cabinet_no,
+            DeviceCommand.generation == generation,
+        )
+    ).scalars().first()
+    owner = db.get(Job, cmd.job_id) if cmd is not None and cmd.job_id else None
+
+    if owner is not None and owner.is_terminal:
+        # 终态工单（含已撤单）的回执：补发/迟到都不能改变终态、不能开放展柜
+        _log(
+            db,
+            owner,
+            "TERMINAL_REPORT_IGNORED",
+            f"工单已为终态 {owner.status}，收到 gen={generation} 回报"
+            f"（显示 {displayed_item!r}），忽略，不改变工单状态与展柜开放状态",
+        )
+        result["ignored"] = True
+        result["status"] = owner.status
+        db.commit()
+        return result
+
+    job = _active_job(db, cabinet_no)
     if job is None:
         db.commit()
         result["detail"] = "当前无进行中工单，仅更新设备最后回报"
         return result
+
+    result["status"] = job.status
 
     if generation < job.device_generation:
         # 迟到的旧回报：只记流水，不推进任何状态
